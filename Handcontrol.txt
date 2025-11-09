@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Виртуальный MIDI Контроллер</title>
+    <!-- 1. Загрузка Tailwind CSS для стилей -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- 2. Загрузка Tone.js для синтеза звука -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/tone/14.8.49/Tone.min.js"></script>
+    
+    <!-- 3. Загрузка MediaPipe (библиотека для отслеживания рук) -->
+    <!-- ВНИМАНИЕ: ЭТИ БИБЛИОТЕКИ МОГУТ НЕ РАБОТАТЬ ПРИ ЗАПУСКЕ ФАЙЛА НАПРЯМУЮ С ДИСКА (file:///...) -->
+    <!-- Рекомендуется запустить файл через ЛОКАЛЬНЫЙ СЕРВЕР (http://) -->
+    <script type="module" src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/vision_bundle.js"></script>
+    <script type="module" src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils@0.3.1675466124/drawing_utils.js"></script>
+    
+    <style>
+        /* Стили для контейнера с кругами и самих кругов */
+        #pad-container {
+            width: 500px;
+            height: 500px;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            pointer-events: none; /* Круги не должны мешать кликам */
+        }
+
+        .pad {
+            position: absolute;
+            width: 70px;
+            height: 70px;
+            border: 3px solid #9ca3af; /* gray-400 */
+            border-radius: 50%;
+            transition: all 0.1s ease;
+            box-shadow: 0 0 15px rgba(0,0,0,0.5);
+            background-color: rgba(0, 0, 0, 0.2);
+            backdrop-filter: blur(5px);
+        }
+
+        .pad.active {
+            background-color: #facc15; /* yellow-400 */
+            border-color: #facc15;
+            transform: scale(1.1);
+            box-shadow: 0 0 20px #facc15;
+        }
+
+        /* Позиционирование 12 кругов по кругу */
+        /* Используем CSS transform для размещения кругов */
+        .pad:nth-child(1) { transform: rotate(0deg) translate(210px) rotate(0deg); }
+        .pad:nth-child(2) { transform: rotate(30deg) translate(210px) rotate(-30deg); }
+        .pad:nth-child(3) { transform: rotate(60deg) translate(210px) rotate(-60deg); }
+        .pad:nth-child(4) { transform: rotate(90deg) translate(210px) rotate(-90deg); }
+        .pad:nth-child(5) { transform: rotate(120deg) translate(210px) rotate(-120deg); }
+        .pad:nth-child(6) { transform: rotate(150deg) translate(210px) rotate(-150deg); }
+        .pad:nth-child(7) { transform: rotate(180deg) translate(210px) rotate(-180deg); }
+        .pad:nth-child(8) { transform: rotate(210deg) translate(210px) rotate(-210deg); }
+        .pad:nth-child(9) { transform: rotate(240deg) translate(210px) rotate(-240deg); }
+        .pad:nth-child(10) { transform: rotate(270deg) translate(210px) rotate(-270deg); }
+        .pad:nth-child(11) { transform: rotate(300deg) translate(210px) rotate(-300deg); }
+        .pad:nth-child(12) { transform: rotate(330deg) translate(210px) rotate(-330deg); }
+        
+        /* Видео-элемент скрыт (нужен только для MediaPipe) */
+        #webcam {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 1px;
+            height: 1px;
+            opacity: 0;
+        }
+        
+        /* Канвас для отрисовки рук */
+        #output_canvas {
+            width: 640px;
+            height: 480px;
+            border-radius: 1rem; 
+            transform: scaleX(-1); /* Зеркальное отражение, как в видео */
+            box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+            background-color: #111827; 
+        }
+
+        /* Анимация загрузки */
+        @keyframes spin {
+            from { transform: rotate(0deg); }
+            to { transform: rotate(360deg); }
+        }
+        .loader {
+            border: 4px solid #4b5563;
+            border-top: 4px solid #3b82f6;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+        }
+    </style>
+</head>
+<body class="bg-gray-900 text-gray-200 font-sans flex items-center justify-center min-h-screen overflow-hidden">
+
+    <div id="app-container" class="relative w-[640px] h-[480px] flex items-center justify-center">
+        
+        <video id="webcam" autoplay playsinline></video>
+        <canvas id="output_canvas"></canvas>
+
+        <!-- Контейнер для 12 музыкальных кругов -->
+        <div id="pad-container">
+            <div class="pad"></div> <div class="pad"></div> <div class="pad"></div>
+            <div class="pad"></div> <div class="pad"></div> <div class="pad"></div>
+            <div class="pad"></div> <div class="pad"></div> <div class="pad"></div>
+            <div class="pad"></div> <div class="pad"></div> <div class="pad"></div>
+        </div>
+
+        <!-- Кнопка запуска и сообщения о статусе -->
+        <div id="status-overlay" class="absolute inset-0 bg-gray-900 bg-opacity-80 backdrop-filter backdrop-blur-md flex flex-col items-center justify-center z-20 rounded-2xl transition-opacity duration-300">
+            <h1 class="text-3xl font-bold mb-4">Виртуальный Контроллер</h1>
+            <p id="status-message" class="text-lg mb-6 text-gray-300 text-center px-4">Нажмите "Запустить" для активации камеры.</p>
+            <button id="start-button" class="px-6 py-3 bg-blue-600 text-white font-semibold rounded-lg shadow-lg hover:bg-blue-700 transition-all focus:outline-none focus:ring-2 focus:ring-blue-400">
+                Запустить
+            </button>
+            <div id="loader" class="loader mt-6 hidden"></div>
+            <p class="text-xs mt-4 text-red-400 text-center px-4">
+                Если вы видите ошибку "reading 'tasks'", запустите этот файл через локальный веб-сервер (например, Termux). Браузер блокирует загрузку библиотек компьютерного зрения с диска.
+            </p>
+        </div>
+    </div>
+
+    <script type="module">
+        // Обязательно ждем загрузки DOM, прежде чем импортировать
+        document.addEventListener("DOMContentLoaded", () => {
+            // Пытаемся импортировать модули MediaPipe
+            const { HandLandmarker, FilesetResolver } = window.mp?.tasks?.vision || {};
+            const { DrawingUtils } = window.mp?.drawing_utils || {};
+
+            // Получение ссылок на DOM-элементы
+            const video = document.getElementById("webcam");
+            const canvasElement = document.getElementById("output_canvas");
+            const canvasCtx = canvasElement.getContext("2d");
+            const pads = document.querySelectorAll(".pad");
+            const startButton = document.getElementById("start-button");
+            const statusOverlay = document.getElementById("status-overlay");
+            const statusMessage = document.getElementById("status-message");
+            const loader = document.getElementById("loader");
+
+            let handLandmarker;
+            const runningMode = "VIDEO";
+            let drawingUtilsInstance; // Переименовано, чтобы избежать конфликта с классом
+            let lastVideoTime = -1;
+            
+            // Ноты для 12 кругов (Хроматическая гамма от C4)
+            const notes = [
+                "C4", "C#4", "D4", "D#4", "E4", "F4", 
+                "F#4", "G4", "G#4", "A4", "A#4", "B4"
+            ];
+            
+            let activePads = new Array(12).fill(false);
+            let synth;
+
+            // --- 1. ИНИЦИАЛИЗАЦИЯ ---
+            async function initializeApp() {
+                // Проверка, что модули MediaPipe были успешно загружены
+                if (!HandLandmarker || !FilesetResolver || !DrawingUtils) {
+                    statusMessage.textContent = "Ошибка загрузки библиотек MediaPipe. Пожалуйста, запустите файл через локальный веб-сервер (http://), чтобы браузер разрешил загрузку модулей.";
+                    loader.classList.add("hidden");
+                    startButton.classList.remove("hidden");
+                    return;
+                }
+
+                try {
+                    // Показываем статус
+                    startButton.classList.add("hidden");
+                    loader.classList.remove("hidden");
+                    statusMessage.textContent = "Запускаем аудиоконтекст...";
+
+                    // Инициализация синтезатора
+                    await Tone.start();
+                    // PolySynth позволяет играть несколько нот одновременно (аккорды)
+                    synth = new Tone.PolySynth(Tone.Synth, {
+                         oscillator: { type: "sawtooth" }, // Выбираем более богатый тембр
+                         envelope: { attack: 0.005, decay: 0.1, sustain: 0.3, release: 1 }
+                    }).toDestination();
+                    console.log("AudioContext запущен.");
+
+                    statusMessage.textContent = "Загрузка модели машинного обучения (это может занять до 20 секунд)...";
+                    
+                    // Инициализация MediaPipe HandLandmarker
+                    const vision = await FilesetResolver.forVisionTasks(
+                        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.3/wasm"
+                    );
+                    handLandmarker = await HandLandmarker.createFromOptions(vision, {
+                        baseOptions: {
+                            modelAssetPath: `https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task`,
+                            delegate: "GPU"
+                        },
+                        runningMode: runningMode,
+                        numHands: 1 // Отслеживаем только одну руку
+                    });
+                    drawingUtilsInstance = new DrawingUtils(canvasCtx);
+                    
+                    statusMessage.textContent = "Модель загружена. Включаем веб-камеру. (Не забудьте разрешить доступ!)";
+                    await enableCam();
+
+                } catch (error) {
+                    console.error("Ошибка при инициализации:", error);
+                    statusMessage.textContent = `Критическая ошибка: ${error.message}. Попробуйте снова или используйте другой браузер/сервер.`;
+                    loader.classList.add("hidden");
+                    startButton.classList.remove("hidden");
+                }
+            }
+
+            // --- 2. ЗАПУСК ВЕБ-КАМЕРЫ ---
+            async function enableCam() {
+                if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                    statusMessage.textContent = "Ваш браузер не поддерживает API веб-камеры.";
+                    return;
+                }
+
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+                    video.srcObject = stream;
+                    video.addEventListener("loadeddata", () => {
+                        canvasElement.width = video.videoWidth;
+                        canvasElement.height = video.videoHeight;
+                        
+                        // Плавное скрытие оверлея
+                        statusOverlay.classList.add("opacity-0", "pointer-events-none");
+                        setTimeout(() => statusOverlay.classList.add("hidden"), 300);
+                        
+                        predictWebcam(); // Запускаем цикл обработки
+                    });
+                } catch (err) {
+                    console.error("Ошибка доступа к камере: ", err);
+                    statusMessage.textContent = "Доступ к камере заблокирован. Разрешите его в настройках браузера.";
+                    loader.classList.add("hidden");
+                    startButton.classList.remove("hidden");
+                }
+            }
+            
+            // --- 3. ГЛАВНЫЙ ЦИКЛ ОБРАБОТКИ ---
+            async function predictWebcam() {
+                if (!handLandmarker || video.readyState < 2) {
+                    window.requestAnimationFrame(predictWebcam);
+                    return;
+                }
+
+                let startTimeMs = performance.now();
+                
+                if (video.currentTime !== lastVideoTime) {
+                    lastVideoTime = video.currentTime;
+                    
+                    // Детектируем руки на кадре
+                    const results = handLandmarker.detectForVideo(video, startTimeMs);
+
+                    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+                    if (results.landmarks && results.landmarks.length > 0) {
+                        const hand = results.landmarks[0]; 
+                        
+                        // Рисуем контуры руки
+                        drawingUtilsInstance.drawConnectors(hand, HandLandmarker.HAND_CONNECTIONS, { color: "#FFFFFF", lineWidth: 3 });
+                        drawingUtilsInstance.drawLandmarks(hand, { color: "#00FF00", lineWidth: 2, radius: 3 });
+
+                        checkCollision(hand);
+                    } else {
+                        // Если рук нет, "отпускаем" все ноты
+                        releaseAllPads();
+                    }
+                }
+                window.requestAnimationFrame(predictWebcam);
+            }
+            
+            // --- 4. ПРОВЕРКА КОЛЛИЗИЙ (ПАЛЕЦ + КРУГ) ---
+            function checkCollision(hand) {
+                // Нас интересует кончик указательного пальца (landmark #8)
+                const fingertip = hand[8]; 
+                
+                if (!fingertip) return;
+
+                // Пересчитываем координаты MediaPipe (0.0-1.0) в пиксели канваса (0-640/480)
+                // (1.0 - fingertip.x) используется для зеркального отражения
+                const tipX = (1.0 - fingertip.x) * canvasElement.width;
+                const tipY = fingertip.y * canvasElement.height;
+                
+                let notesToPlay = [];
+                let notesToRelease = [];
+
+                // Вычисляем позицию канваса, чтобы правильно соотнести координаты кругов и пальца
+                const canvasRect = canvasElement.getBoundingClientRect();
+                
+                pads.forEach((pad, index) => {
+                    const padRect = pad.getBoundingClientRect();
+                    
+                    // Рассчитываем X, Y центра круга относительно канваса
+                    const padX = (padRect.left - canvasRect.left) + padRect.width / 2;
+                    const padY = (padRect.top - canvasRect.top) + padRect.height / 2;
+                    const padRadius = padRect.width / 2;
+                    
+                    // Дистанция от пальца до центра круга
+                    const distance = Math.sqrt(Math.pow(tipX - padX, 2) + Math.pow(tipY - padY, 2));
+
+                    if (distance < padRadius * 1.5) { // Увеличиваем радиус для лучшего срабатывания на мобильных
+                        // КОЛЛИЗИЯ!
+                        if (!activePads[index]) {
+                            pad.classList.add("active");
+                            notesToPlay.push(notes[index]); 
+                            activePads[index] = true;
+                        }
+                    } else {
+                        // НЕТ КОЛЛИЗИИ
+                        if (activePads[index]) {
+                            pad.classList.remove("active");
+                            notesToRelease.push(notes[index]); 
+                            activePads[index] = false;
+                        }
+                    }
+                });
+
+                // Оптимизация Tone.js: играем и отпускаем ноты пачкой
+                const now = Tone.now();
+                if (notesToPlay.length > 0) {
+                    synth.triggerAttack(notesToPlay, now);
+                }
+                if (notesToRelease.length > 0) {
+                    synth.triggerRelease(notesToRelease, now);
+                }
+            }
+            
+            function releaseAllPads() {
+                let notesToRelease = [];
+                 pads.forEach((pad, index) => {
+                     if (activePads[index]) {
+                        pad.classList.remove("active");
+                        notesToRelease.push(notes[index]);
+                        activePads[index] = false;
+                     }
+                 });
+                 if (notesToRelease.length > 0) {
+                     synth.triggerRelease(notesToRelease, Tone.now());
+                 }
+            }
+
+            // Назначаем событие на кнопку "Запустить"
+            startButton.addEventListener("click", initializeApp);
+        });
+    </script>
+</body>
+</html>
+
